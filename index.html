@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Alba · Galería privada</title>
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+body{margin:0;min-height:100vh;background:radial-gradient(ellipse at top,#422a59,#13101d 60%);color:#f8f3fc;font:16px system-ui}
+main{max-width:900px;margin:auto;padding:32px 16px} header,nav{display:flex;align-items:center;justify-content:space-between;gap:12px}
+h1{font-size:clamp(2.5rem,10vw,5rem);margin:0;letter-spacing:-.08em} p{color:#dbcee8}
+.panel,article{background:#241b31;border:1px solid #554163;border-radius:18px;padding:16px;margin-top:16px}
+form{display:grid;gap:12px} label{display:grid;gap:5px}
+input,button{font:inherit;border-radius:10px;padding:10px}
+input{max-width:100%;color:inherit;border:1px solid #705783;background:#171020}
+button{background:#dabbff;color:#20142b;border:0;cursor:pointer}
+button:disabled{opacity:.5;cursor:default} #grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin:0 0 16px}
+article{overflow-wrap:anywhere} article img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px} article p{font-size:.85rem}
+</style>
+<main>
+<header><div><h1>Alba</h1><p>Tu espacio privado</p></div><button id="lock" type="button">🔒 Entrar</button></header>
+<p id="msg" role="status">Toca el candado para entrar.</p>
+<form id="login" class="panel" hidden>
+  <label>Correo <input id="email" type="email" autocomplete="username" required></label>
+  <label>Contraseña <input id="password" type="password" autocomplete="current-password" required></label>
+  <button>Entrar</button>
+</form>
+<section id="vault" hidden>
+  <form id="upload" class="panel">
+    <label>Foto, máximo 6 MB
+      <input id="file" type="file" accept="image/jpeg,image/png,image/webp,image/gif" required>
+    </label>
+    <button>Subir archivo</button>
+  </form>
+  <div id="grid"></div>
+  <nav><button id="prev" type="button">Anterior</button><span id="page"></span><button id="next" type="button">Siguiente</button></nav>
+</section>
+</main>
+<script type="module">
+import {createClient} from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+
+const URL_PROYECTO = 'https://fbdxyylwgjmhffbhhbdn.supabase.co';
+const CLAVE_PUBLICABLE = 'sb_publishable_-iUC_PBeeRxINPIigfryEQ_4yRlgZ9h';
+const $ = id => document.getElementById(id);
+const msg = t => { $('msg').textContent = t; };
+const tipos = {'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif'};
+let api, bucket, activo = false, pagina = 0, revision = 0;
+const urls = new Set();
+
+function limpiar() {
+  for (const url of urls) URL.revokeObjectURL(url);
+  urls.clear();
+  $('grid').replaceChildren();
+}
+async function listar() {
+  const esta = ++revision;
+  limpiar();
+  $('prev').disabled = $('next').disabled = true;
+  const {data,error} = await bucket.list('',{limit:13,offset:pagina*12,sortBy:{column:'created_at',order:'desc'}});
+  if (!activo || esta !== revision) return;
+  if (error) { msg('No pude cargar la galería: '+error.message); return; }
+  $('page').textContent = 'Página '+(pagina+1);
+  $('prev').disabled = pagina === 0;
+  $('next').disabled = data.length < 13;
+  msg(data.length ? '' : 'Todavía no hay archivos en esta página.');
+  for (const f of data.slice(0,12)) {
+    if (!f.id) continue;
+    const card = document.createElement('article');
+    const nombre = document.createElement('p');
+    nombre.textContent = f.name.replace(/^[0-9a-f-]{36}--/i,'');
+    const btn = document.createElement('button');
+    btn.textContent = 'Descargar';
+    card.append(nombre,btn);
+    $('grid').append(card);
+    const bajar = () => bucket.download(f.name);
+    btn.onclick = async () => {
+      const res = await bajar();
+      if (!activo || esta !== revision) return;
+      if (res.error) { msg('No se pudo descargar: '+res.error.message); return; }
+      const url = URL.createObjectURL(res.data);
+      const a = document.createElement('a');
+      a.href = url; a.download = nombre.textContent;
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url),10000);
+    };
+    if (/\.(jpg|png|webp|gif)$/i.test(f.name)) {
+      bajar().then(({data:blob,error:e}) => {
+        if (e || !blob || !activo || esta !== revision) return;
+        const img = document.createElement('img');
+        img.alt = nombre.textContent;
+        img.src = URL.createObjectURL(blob);
+        urls.add(img.src); card.prepend(img);
+      }).catch(() => {});
+    }
+  }
+}
+function iniciar() {
+  if (URL_PROYECTO.includes('TU-PROYECTO') || CLAVE_PUBLICABLE.includes('PEGA_TU_CLAVE') ||
+      !CLAVE_PUBLICABLE.startsWith('sb_publishable_')) {
+    msg('Completa la URL y la clave publicable de Supabase en el código.');
+    $('lock').disabled = true;
+    return;
+  }
+  api = createClient(URL_PROYECTO,CLAVE_PUBLICABLE,{auth:{persistSession:false}});
+  bucket = api.storage.from('alba-vault');
+  $('lock').onclick = async () => {
+    if (!activo) { $('login').hidden = !$('login').hidden; return; }
+    activo = false; revision++; limpiar(); $('vault').hidden = true;
+    $('lock').textContent = '🔒 Entrar'; $('lock').disabled = true;
+    msg('Galería cerrada.');
+    try { await api.auth.signOut({scope:'local'}); }
+    finally { location.reload(); }
+  };
+  $('login').onsubmit = async e => {
+    e.preventDefault();
+    const btn = e.submitter;
+    btn.disabled = true;
+    try {
+      const {error} = await api.auth.signInWithPassword({email:$('email').value.trim(),password:$('password').value});
+      if (error) { msg('No pude iniciar sesión: '+error.message); return; }
+      activo = true; $('password').value = ''; $('login').hidden = true;
+      $('vault').hidden = false; $('lock').textContent = '🔓 Cerrar sesión';
+      await listar();
+    } catch { msg('No pude conectar con Supabase.'); }
+    finally { btn.disabled = false; }
+  };
+  $('upload').onsubmit = async e => {
+    e.preventDefault();
+    const f = $('file').files[0];
+    if (!activo || !f) return;
+    const ext = tipos[f.type];
+    if (!ext || f.size > 6000000) { msg('Elige una foto JPG, PNG, WebP o GIF de hasta 6 MB.'); return; }
+    const base = f.name.replace(/\.[^.]+$/,'').replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,70) || 'archivo';
+    const nombre = crypto.randomUUID()+'--'+base+'.'+ext;
+    const btn = e.submitter;
+    btn.disabled = true; msg('Subiendo…');
+    try {
+      const {error} = await bucket.upload(nombre,f,{contentType:f.type,upsert:false});
+      if (!activo) return;
+      if (error) { msg('No se pudo subir: '+error.message); return; }
+      $('file').value = ''; pagina = 0;
+      await listar();
+    } catch { if (activo) msg('No se pudo conectar para subir el archivo.'); }
+    finally { btn.disabled = false; }
+  };
+  $('prev').onclick = () => { if (pagina > 0) { pagina--; listar(); } };
+  $('next').onclick = () => { pagina++; listar(); };
+}
+try { iniciar(); } catch { msg('Revisa la URL y la clave publicable de tu proyecto.'); }
+</script>
