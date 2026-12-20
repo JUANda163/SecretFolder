@@ -14,7 +14,7 @@ input,button{font:inherit;border-radius:10px;padding:10px}
 input{max-width:100%;color:inherit;border:1px solid #705783;background:#171020}
 button{background:#dabbff;color:#20142b;border:0;cursor:pointer}
 button:disabled{opacity:.5;cursor:default} #grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin:0 0 16px}
-article{overflow-wrap:anywhere} article img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px} article p{font-size:.85rem}
+article{overflow-wrap:anywhere} article img,article video{width:100%;aspect-ratio:1;object-fit:contain;background:#171020;border-radius:10px} article button{margin:2px} article p{font-size:.85rem}
 </style>
 <main>
 <header><div><h1>Alba</h1><p>Tu espacio privado</p></div><button id="lock" type="button">🔒 Entrar</button></header>
@@ -26,8 +26,8 @@ article{overflow-wrap:anywhere} article img{width:100%;aspect-ratio:1;object-fit
 </form>
 <section id="vault" hidden>
   <form id="upload" class="panel">
-    <label>Foto, máximo 6 MB
-      <input id="file" type="file" accept="image/jpeg,image/png,image/webp,image/gif" required>
+    <label>Foto o video, hasta 50 MB
+      <input id="file" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,video/mp4,video/webm,video/quicktime" required>
     </label>
     <button>Subir archivo</button>
   </form>
@@ -42,7 +42,35 @@ const URL_PROYECTO = 'https://fbdxyylwgjmhffbhhbdn.supabase.co';
 const CLAVE_PUBLICABLE = 'sb_publishable_-iUC_PBeeRxINPIigfryEQ_4yRlgZ9h';
 const $ = id => document.getElementById(id);
 const msg = t => { $('msg').textContent = t; };
-const tipos = {'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif'};
+const tipos = Object.freeze({'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif','image/heic':'heic','image/heif':'heif','video/mp4':'mp4','video/webm':'webm','video/quicktime':'mov'});
+const MAX_BYTES = 50_000_000;
+let subidaActiva = null;
+async function subirGrande(f,nombre) {
+  const {data:{session},error} = await api.auth.getSession();
+  if (error || !session || !activo) throw Error('Vuelve a iniciar sesión.');
+  const {Upload} = await import('https://cdn.jsdelivr.net/npm/tus-js-client@4/+esm');
+  if (!activo) throw Error('Sesión cerrada.');
+  const host = new URL(URL_PROYECTO).hostname.replace(/\.supabase\.co$/, '.storage.supabase.co');
+  return new Promise((resolve,reject) => {
+    const upload = new Upload(f,{
+      endpoint:'https://'+host+'/storage/v1/upload/resumable',
+      headers:{authorization:'Bearer '+session.access_token},
+      metadata:{bucketName:'alba-vault',objectName:nombre,contentType:f.type,cacheControl:'3600'},
+      chunkSize:6*1024*1024,
+      retryDelays:[0,2000,5000,10000],
+      uploadDataDuringCreation:true,
+      storeFingerprintForResuming:false,
+      onProgress:(bytes,total) => { if(activo && total) msg('Subiendo… '+Math.floor(100*bytes/total)+'%'); },
+      onSuccess:() => resolve(),
+      onError:err => {
+        const status=err.originalResponse?.getStatus?.();
+        reject(Error(status===413?'El límite de Supabase es menor: revisa el tamaño permitido del bucket.':status===415?'El bucket no permite este formato. Revisa los tipos MIME permitidos.':'No se pudo subir. Revisa la conexión y la configuración de Storage.'));
+      }
+    });
+    subidaActiva = upload;
+    upload.start();
+  }).finally(() => { subidaActiva = null; });
+}
 let api, bucket, activo = false, pagina = 0, revision = 0;
 const urls = new Set();
 
@@ -82,14 +110,26 @@ async function listar() {
       document.body.append(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url),10000);
     };
-    if (/\.(jpg|png|webp|gif)$/i.test(f.name)) {
-      bajar().then(({data:blob,error:e}) => {
-        if (e || !blob || !activo || esta !== revision) return;
-        const img = document.createElement('img');
-        img.alt = nombre.textContent;
-        img.src = URL.createObjectURL(blob);
-        urls.add(img.src); card.prepend(img);
-      }).catch(() => {});
+    const esVideo = /\.(mp4|webm|mov)$/i.test(f.name);
+    const visible = esVideo || /\.(jpg|png|webp|gif|heic|heif)$/i.test(f.name);
+    if (visible) {
+      const ver=document.createElement('button');
+      ver.textContent=esVideo?'Ver video':'Ver foto';
+      card.insertBefore(ver,btn);
+      ver.onclick=async()=>{
+        ver.disabled=true; msg('Cargando archivo…');
+        try {
+          const {data:blob,error:e}=await bajar();
+          if (!activo || esta!==revision) return;
+          if(e || !blob) throw Error('No se pudo cargar.');
+          const el=document.createElement(esVideo?'video':'img');
+          if(esVideo){el.controls=true;el.playsInline=true;}
+          else el.alt=nombre.textContent;
+          el.addEventListener('error',()=>{if(activo&&esta===revision)msg('Este formato no se previsualiza en tu navegador. Puedes descargarlo.');},{once:true});
+          el.src=URL.createObjectURL(blob);
+          urls.add(el.src);card.prepend(el);ver.remove();msg('');
+        } catch {if(activo&&esta===revision){ver.disabled=false;msg('No se pudo abrir el archivo.');}}
+      };
     }
   }
 }
@@ -107,7 +147,10 @@ function iniciar() {
     activo = false; revision++; limpiar(); $('vault').hidden = true;
     $('lock').textContent = '🔒 Entrar'; $('lock').disabled = true;
     msg('Galería cerrada.');
-    try { await api.auth.signOut({scope:'local'}); }
+    try {
+      if(subidaActiva) await subidaActiva.abort().catch(()=>{});
+      await api.auth.signOut({scope:'local'});
+    }
     finally { location.reload(); }
   };
   $('login').onsubmit = async e => {
@@ -126,20 +169,20 @@ function iniciar() {
   $('upload').onsubmit = async e => {
     e.preventDefault();
     const f = $('file').files[0];
-    if (!activo || !f) return;
-    const ext = tipos[f.type];
-    if (!ext || f.size > 6000000) { msg('Elige una foto JPG, PNG, WebP o GIF de hasta 6 MB.'); return; }
+    if (!activo || !f || subidaActiva) return;
+    const ext = Object.hasOwn(tipos,f.type) ? tipos[f.type] : null;
+    if(!ext){msg('Elige una foto o video compatible. Para video, MP4 es la opción más compatible.');return;}
+    if(!f.size || f.size > MAX_BYTES){msg('El archivo debe pesar entre 1 byte y 50 MB.');return;}
     const base = f.name.replace(/\.[^.]+$/,'').replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,70) || 'archivo';
     const nombre = crypto.randomUUID()+'--'+base+'.'+ext;
     const btn = e.submitter;
     btn.disabled = true; msg('Subiendo…');
     try {
-      const {error} = await bucket.upload(nombre,f,{contentType:f.type,upsert:false});
+      await subirGrande(f,nombre);
       if (!activo) return;
-      if (error) { msg('No se pudo subir: '+error.message); return; }
       $('file').value = ''; pagina = 0;
       await listar();
-    } catch { if (activo) msg('No se pudo conectar para subir el archivo.'); }
+    } catch (err) { if (activo) msg(err.message || 'No se pudo subir el archivo.'); }
     finally { btn.disabled = false; }
   };
   $('prev').onclick = () => { if (pagina > 0) { pagina--; listar(); } };
